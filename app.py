@@ -1,98 +1,105 @@
-import argparse
+# Запуск приложения
 
 import uvicorn
 from starlette.applications import Starlette
-from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
-from starlette import status
+from starlette.middleware.sessions import SessionMiddleware
+from mako.lookup import TemplateLookup
 
-from mako.template import Template
+from database import SessionLocal
+from models import Match, Player, CardData
+from logic import GameController
 
-usernames = []
-
-
-async def start_page(request: Request):
-    template = Template("""
-    <!doctype html>
-    <head>
-        <title>Game Start</title>
-    </head>
-    <body>
-        <div class="box">
-            <h2>Username</h2>
-            <form action="/play" method="post">
-                <input type="text" name="username" placeholder="Username" required>
-                <button type="submit">play</button>
-            </form>
-        </div>
-    </body>
-    </html>
-    """)
-    return HTMLResponse(template.render())
+templates = TemplateLookup(directories=['templates'])
 
 
-async def play_page(request: Request):
+async def index(request):
+    return HTMLResponse(templates.get_template("index.mako").render())
+
+
+async def join(request):
     form = await request.form()
-    username = (form.get("username") or "").strip()
+    username = form.get("username")
+    db = SessionLocal()
 
-    if username and username not in usernames:
-        usernames.append(username)
+    match = db.query(Match).filter_by(phase="WAITING").first()
+    if not match:
+        match = Match()
+        db.add(match)
+        db.flush()
 
-    template = Template("""
-    <!doctype html>
-    <head>
-        <title>Players</title>
-    </head>
-    <body>
-        <div>
-            <h1>Hello, ${username | h}!</h1>
-            <h3>Подключенные Username:</h3>
-            <ul>
-            % for item in usernames:
-                <li>${item | h}</li>
-            % endfor
-            </ul>
+    player = Player(username=username, match_id=match.id)
+    db.add(player)
+    db.commit()
 
-            <form action="/disconnect" method="post">
-                <input type="hidden" name="username" value="${username | h}">
-                <button type="submit">disconnect</button>
-            </form>
-        </div>
-    </body>
-    </html>
-    """)
-    return HTMLResponse(template.render(username=username, usernames=usernames))
+    request.session["player_id"] = player.id
+    return RedirectResponse("/game", status_code=303)
 
 
-async def disconnect_page(request: Request):
-    form = await request.form()
-    username = (form.get("username") or "").strip()
+async def game(request):
+    p_id = request.session.get("player_id")
+    if not p_id:
+        return RedirectResponse("/")
 
-    if username in usernames:
-        usernames.remove(username)
+    db = SessionLocal()
+    try:
+        me = db.get(Player, p_id)
+        match = db.get(Match, me.match_id)
+        opp = db.query(Player).filter(Player.match_id == match.id, Player.id != me.id).first()
 
-    return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+        if match.phase == "WAITING" and opp:
+            match.phase = "CHAR_SELECT"
+            db.commit()
+
+        hand_cards = db.query(CardData).filter(CardData.id.in_(me.hand)).all() if me.hand else []
+        options = GameController.get_options(db, match.phase) if not me.ready else []
+
+        return HTMLResponse(templates.get_template("game.mako").render(
+            me=me, match=match, opponent=opp, phase=match.phase, options=options, hand_cards=hand_cards
+        ))
+    except Exception as ex:
+        print(f"Ошибка: {ex}")
+        return HTMLResponse("Произошла ошибка базы данных", status_code=500)
+    finally:
+        db.close()
 
 
-def create_app() -> Starlette:
-    return Starlette(
-        routes=[
-            Route("/", start_page, methods=["GET"]),
-            Route("/play", play_page, methods=["POST"]),
-            Route("/disconnect", disconnect_page, methods=["POST"]),
-        ]
-    )
+async def action(request):
+    db = SessionLocal()
+    try:
+        p_id = request.session.get("player_id")
+        me = db.get(Player, p_id)
+        match = db.get(Match, me.match_id)
+        form = await request.form()
+
+        choice_id = form.get("choice_id")
+        if choice_id:
+            GameController.apply_choice(db, me, match, int(choice_id))
+        else:
+            me.ready = 1
+            db.commit()
+
+        opp = db.query(Player).filter(Player.match_id == match.id, Player.id != me.id).first()
+        if opp and opp.ready and me.ready:
+            GameController.next_phase(db, match)
+
+        return RedirectResponse("/game", status_code=303)
+    except Exception as ex:
+        db.rollback()
+        print(f"Ошибка при сохранении: {ex}")
+        return HTMLResponse("Ошибка записи в базу", status_code=500)
+    finally:
+        db.close()
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8080)
-    args = parser.parse_args()
-
-    app = create_app()
-    uvicorn.run(app, host="0.0.0.0", port=args.port)
-
+app = Starlette(debug=True, routes=[
+    Route("/", index),
+    Route("/join", join, methods=["POST"]),
+    Route("/game", game),
+    Route("/action", action, methods=["POST"]),
+])
+app.add_middleware(SessionMiddleware, secret_key="G@me_Secret_99")
 
 if __name__ == "__main__":
-    main()
+    uvicorn.run(app, host="0.0.0.0", port=8080)
